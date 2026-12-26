@@ -63,9 +63,9 @@ class RulesTest(unittest.TestCase):
         cleared = g.lock()
         self.assertEqual(cleared, 1)
         self.assertEqual(g.last_cleared_rows, [ROWS - 1])
-        self.assertEqual(g.score, 100)
+        self.assertEqual(g.score, 10)
 
-    def test_tetris_scores_800_and_records_drop(self):
+    def test_tetris_scores_tetris_and_records_drop(self):
         g = Tetris(rng=random.Random(5))
         g.board = empty_board()
         for r in range(ROWS - 4, ROWS):
@@ -74,7 +74,8 @@ class RulesTest(unittest.TestCase):
         dist, cleared = g.hard_drop()
         self.assertEqual(cleared, 4)
         self.assertEqual(g.last_cleared_rows, [ROWS - 4, ROWS - 3, ROWS - 2, ROWS - 1])
-        self.assertEqual(g.score, 800 + dist * 2)
+        # 四连消 80（旧 800 的 1/10）+ 硬降每格 2 分 ÷10 取整
+        self.assertEqual(g.score, 80 + dist * 2 // 10)
         kind, _cells, x, start_y, drop_dist = g.last_drop
         self.assertEqual((kind, x, start_y, drop_dist), ("I", 2, 0, dist))
 
@@ -86,15 +87,15 @@ class RulesTest(unittest.TestCase):
         dist1, c1 = g.hard_drop()
         self.assertEqual(c1, 1)
         self.assertEqual(g.combo, 0)          # 第一次消行没有连击加成
-        self.assertEqual(g.score, 100 + dist1 * 2)
-        # 第二次连续消行：基础 100 + 连击 50*1*1
+        self.assertEqual(g.score, 10 + dist1 * 2 // 10)
+        # 第二次连续消行：基础 10 + 连击 5*1*1（均为旧规则 ÷10）
         g.board = empty_board()
         fill_row(g, ROWS - 1, holes=(4,))
         g.kind, g.rot, g.x, g.y = "I", 1, 2, 0
         dist2, c2 = g.hard_drop()
         self.assertEqual(c2, 1)
         self.assertEqual(g.combo, 1)
-        self.assertEqual(g.score, 100 + dist1 * 2 + 100 + 50 + dist2 * 2)
+        self.assertEqual(g.score, 10 + dist1 * 2 // 10 + 10 + 5 + dist2 * 2 // 10)
         # 未消行则连击清零
         g.board = empty_board()
         g.kind, g.rot, g.x, g.y = "O", 0, 8, 0
@@ -164,6 +165,43 @@ class AiHelpersTest(unittest.TestCase):
         g.next_queue = ["O", "T", "S"]
         best = g.ranked_endings(1)[0]
         self.assertGreater(best[0], g.evaluate_action(1, 0))  # 消行的落点得分高于不消行的落点
+
+    def test_high_score_record_with_time(self):
+        # 最高分存档包含取得时间（24 小时制，精确到分）；旧存档用文件时间回填
+        import tempfile
+        from datetime import datetime
+        from pathlib import Path
+        from tetris import load_high_record, save_high_record
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "highscore.json"
+            save_high_record(3902, "2026-12-26 23:05", p)
+            self.assertEqual(load_high_record(p), (3902, "2026-12-26 23:05"))
+            p.write_text('{"best": 500}', encoding="utf-8")
+            best, at = load_high_record(p)
+            self.assertEqual(best, 500)
+            self.assertEqual(at, datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M"))
+            save_high_record(0, "2026-12-26 23:05", p)
+            self.assertEqual(load_high_record(p), (0, ""))
+
+    def test_fixed_9_16_window(self):
+        # 窗口分辨率固定为 576x1024（9:16 竖屏比例），为安卓移植预留
+        from tetris import WIN_H, WIN_W
+        self.assertEqual((WIN_W, WIN_H), (576, 1024))
+        self.assertEqual(WIN_W * 16, WIN_H * 9)
+
+    def test_python_comment_quips(self):
+        # 点评完全由 Python 模板生成：按消行数、连击数、终局得分档位取池内文案
+        from tetris import CLEAR_QUIPS, COMBO_QUIPS, OVER_QUIPS, game_over_quip, line_quip
+        for cleared in (1, 2, 3, 4):
+            for _ in range(5):
+                self.assertIn(line_quip(cleared), CLEAR_QUIPS[cleared])
+        self.assertIn(line_quip(1, combo=2), [t.format(n=3) for t in COMBO_QUIPS])
+        self.assertIn(game_over_quip(99999), OVER_QUIPS[0][1])
+        self.assertIn(game_over_quip(2000), OVER_QUIPS[1][1])
+        self.assertIn(game_over_quip(500), OVER_QUIPS[2][1])
+        self.assertIn(game_over_quip(10), OVER_QUIPS[3][1])
+        a, b = line_quip(1), line_quip(1)
+        self.assertNotEqual(a, b)  # 避免连续两次相同文案
 
 
 if __name__ == "__main__":
