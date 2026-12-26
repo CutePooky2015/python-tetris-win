@@ -170,10 +170,11 @@ class Tetris:
             self.board.insert(0, [" "] * COLS)
         n = len(rows)
         if n:
-            table = {1: 100, 2: 300, 3: 500, 4: 800}
-            base = table.get(n, 800 + (n - 4) * 400)
+            # 计分整体为旧规则的 1/10（向下取整）：单行 10、双行 30、三行 50、四行 80
+            table = {1: 10, 2: 30, 3: 50, 4: 80}
+            base = table.get(n, 80 + (n - 4) * 40)
             self.combo += 1
-            combo_bonus = 50 * self.combo * self.level if self.combo > 0 else 0
+            combo_bonus = 5 * self.combo * self.level if self.combo > 0 else 0
             self.score += base * self.level + combo_bonus
             self.lines += n
             self.level = self.lines // 10 + 1
@@ -200,7 +201,7 @@ class Tetris:
         while not _collides(self.board, self._cells(), self.x, self.y + 1):
             self.y += 1
             dist += 1
-        self.score += dist * 2
+        self.score += dist * 2 // 10     # 原每格 2 分，整体 ÷10 取整（每 5 格 +1）
         self.last_drop = (self.kind, self._cells(), self.x, start_y, dist)
         cleared = self.lock()
         return dist, cleared
