@@ -15,14 +15,16 @@
 
 ## 启动
 
-- 双击 `start_tetris.bat`（优先使用内置 Python 路径，找不到则回退到 PATH 里的 `pythonw`）。
-- 或命令行：
+环境要求：Windows + Python 3.10 及以上（仅用标准库，无需安装任何第三方依赖）。
+
+- 双击 `start_tetris.bat`（自动查找本机 Python：优先 Windows 默认安装目录，其次 PATH 中的 `pythonw` / `python`，以无控制台窗口方式启动）。
+- 或在项目目录下执行命令行：
 
 ```powershell
-& "C:\Users\teddy\AppData\Local\Programs\Python\Python315\python.exe" "C:\Users\teddy\Documents\Trae-CN\temp_20261226_02\tetris.py"
+python tetris.py
 ```
 
-- 或直接运行打包好的单文件 EXE：`dist\Tetris.exe`（无需安装 Python，最高分存档在 exe 同目录的 `highscore.json`；GitHub Release 附件为同一文件）。
+- 或直接运行单文件 EXE：从 Releases 页面下载 `Tetris.exe`（无需安装 Python；最高分存档保存在 exe 同目录的 `highscore.json`）。
 
 ## 界面分辨率
 
@@ -36,7 +38,7 @@
 | --- | --- |
 | ← / → 或 A / D | 左右移动 |
 | ↑ / W / 空格 | 顺时针旋转 |
-| ↓ 或 S | 硬降（每格 +2 分，带拖影） |
+| ↓ 或 S | 硬降（带拖影；得分按 `距离 × 2 ÷ 10` 取整） |
 | C | 暂存 / 取回方块（每个方块限一次） |
 | H | 切换自动演示（纯 Python 计算落点） |
 | P | 暂停 / 继续 |
@@ -58,7 +60,7 @@
 - **消行动画**：消行瞬间整行白色闪烁 160ms；硬降距离 ≥3 格时显示同色拖影 120ms。
 - **音效**：移动、旋转、暂存、落底、硬降、消行、四连消、点评、终局各有提示音，按 M 静音。
 - **点评（纯 Python）**：消行、连击或游戏结束时，从内置文案池随机挑一句中文短评（避免连续重复）；面板保留最近 3 条（最新在最上），不依赖网络或模型。
-- **最高分**：超过历史最高时自动写入 `highscore.json`（含取得日期时间，如 `{"best": 3902, "at": "2026-12-26 23:05"}`），面板在"最高 N"下方显示该时间（24 小时制，精确到分；旧存档无时间时用文件修改时间回填）；按 B 在游戏窗口内确认后可清零并保存（清零后棋盘顶部短暂提示"最高分已清除"）。
+- **最高分**：超过历史最高时自动写入 `highscore.json`（含取得日期时间，如 `{"best": 390, "at": "2026-12-26 21:56"}`），面板在"最高 N"下方显示该时间（24 小时制，精确到分；旧存档无时间时用文件修改时间回填）；按 B 在游戏窗口内确认后可清零并保存（清零后棋盘顶部短暂提示"最高分已清除"）。
 - **确认框**：Esc 退出与 B 清除最高分都在游戏棋盘范围内绘制模态确认框（自动暂停、忽略其它操作键），支持鼠标点击按钮或 Enter/Y 确认、Esc/N 取消，取消后恢复原运行/暂停状态。
 - **输入法**：进入游戏后用 Windows API（`ImmAssociateContext`）解除本窗口的输入法上下文，中文输入法不会截获 A/D/W/S 等按键；退出或关闭窗口时恢复。
 
@@ -72,7 +74,7 @@
 ## 运行测试
 
 ```powershell
-& "C:\Users\teddy\AppData\Local\Programs\Python\Python315\python.exe" -X utf8 -m unittest test_tetris -v
+python -X utf8 -m unittest test_tetris -v
 ```
 
 覆盖：预览队列长度、暂存与交换及单次限制、重力锁定消行、四连消计分与硬降轨迹记录、连击加成与清零、踢墙旋转、顶出判负、候选落点排序与合法性、微操作序列生成、自动策略长局稳定性与消行效率、消行落点偏好、Python 点评文案池。
