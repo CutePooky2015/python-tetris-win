@@ -1,17 +1,17 @@
-"""俄罗斯方块（tkinter 界面）：自动模式用纯 Python El-Tetris 策略，本地模型仅负责短评。
+"""俄罗斯方块（tkinter 界面）：自动模式与点评全部由纯 Python 计算/生成，不依赖任何模型。
 
 操作：←→/A D 移动，↑/W/空格 旋转，↓/S 硬降，C 暂存，
-      H 自动演示，P 暂停，M 静音，R 重开，B 清除最高分，L 本地模型开关，
+      H 自动演示，P 暂停，M 静音，R 重开，B 清除最高分，
       Esc 退出（在游戏窗口内弹出确认框）。进入游戏后屏蔽中文输入法。
 """
 from __future__ import annotations
 
 import json
-import queue
+import random
 import sys
-import threading
 import time
 import tkinter as tk
+from datetime import datetime
 from pathlib import Path
 
 try:
@@ -22,17 +22,18 @@ except ImportError:  # 非 Windows 平台没有 ctypes.windll
     wintypes = None
 
 import sounds
-from llm_client import LocalLLM
 from tetris_core import (COLORS, COLS, LOCK_DELAY_MS, MAX_LOCK_RESETS, PIECES,
                          ROWS, Tetris)
 
-CELL = 30
+CELL = 34
 PAD = 16
-BOARD_W, BOARD_H = COLS * CELL, ROWS * CELL
-PANEL_X = PAD + BOARD_W + PAD
-PANEL_W = 230
-WIN_W = PANEL_X + PANEL_W + PAD
-WIN_H = BOARD_H + PAD * 2
+BOARD_W, BOARD_H = COLS * CELL, ROWS * CELL      # 340 x 680
+PANEL_X = PAD + BOARD_W + PAD                    # 372
+PANEL_W = 188
+WIN_W = PANEL_X + PANEL_W + PAD                  # 576
+WIN_H = 1024                                     # 9:16 竖屏比例（为安卓移植预留），窗口固定不可缩放
+FOOTER_Y = PAD + BOARD_H + PAD                   # 712：底部卡片起点（高 296）
+assert WIN_W * 16 == WIN_H * 9, "窗口宽高比必须固定为 9:16"
 BG = "#0b1220"
 PANEL_BG = "#111c33"
 GRID = "#1e293b"
@@ -50,11 +51,88 @@ AI_STEP_MS = 45     # 自动模式下每个微操作的间隔
 FLASH_MS = 160      # 消行闪烁时长
 TRAIL_MS = 120      # 硬降拖影时长
 
+# ---- 点评文案池：消行/连击/终局时由 Python 直接挑一句 ----
+CLEAR_QUIPS = {
+    1: ["单行消除，稳扎稳打！", "稳稳的一行，节奏不错！", "小步快跑，先消一行！", "一行的快乐，也很实在。"],
+    2: ["双行消除，手感在线！", "一箭双雕，漂亮！", "两行一起消，效率翻倍！", "双连消，节奏起来了！"],
+    3: ["三行消除，全场瞩目！", "三行连消，行云流水！", "一次三行，太顶了！"],
+    4: ["四连消！直接封神！", "TETRIS！满屏震撼！", "四行全清，全场起立！"],
+}
+COMBO_QUIPS = [
+    "连击 x{n}，根本停不下来！",
+    "连续消行 x{n}，太丝滑了！",
+    "{n} 连击！手感和运气都在！",
+    "连击 x{n}，稳住别浪！",
+]
+OVER_QUIPS = [
+    (5000, ["5000+ 高分收场，太强了！", "这分数，值得炫耀一下！"]),
+    (1500, ["分数不错，下次冲更高！", "稳稳上分，表现很棒！"]),
+    (300, ["稳中有进，继续加油！", "手感渐佳，再来一局！"]),
+    (0, ["新手上路，再来一局！", "别灰心，下一局更精彩！"]),
+]
+_last_quip = None
+
+
+def _pick_quip(pool):
+    """从文案池里随机挑一句，尽量避免连续两次相同。"""
+    global _last_quip
+    choices = list(pool)
+    if len(choices) > 1 and _last_quip in choices:
+        choices.remove(_last_quip)
+    _last_quip = random.choice(choices)
+    return _last_quip
+
+
+def line_quip(cleared, combo=0):
+    """按消行数与连击数生成短评；combo 为连续消行次数减一（0 表示首次消行）。"""
+    if combo > 0:
+        return _pick_quip([t.format(n=combo + 1) for t in COMBO_QUIPS])
+    return _pick_quip(CLEAR_QUIPS.get(cleared, CLEAR_QUIPS[1]))
+
+
+def load_high_record(path=None):
+    """读取最高分存档，返回 (最高分, 取得时间"%Y-%m-%d %H:%M")。
+
+    旧存档缺少时间字段时，用存档文件的最后修改时间作为取得时间。
+    """
+    path = path or HIGH_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return 0, ""
+    if not isinstance(data, dict):
+        return 0, ""
+    best = max(0, int(data.get("best", 0)))
+    at = str(data.get("at") or "")
+    if best > 0 and not at:
+        try:
+            at = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+        except OSError:
+            at = ""
+    return (best, at) if best > 0 else (0, "")
+
+
+def save_high_record(best, at, path=None):
+    path = path or HIGH_FILE
+    try:
+        path.write_text(json.dumps({"best": int(best), "at": at if best > 0 else ""},
+                                   ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def game_over_quip(score):
+    """按最终得分档位生成终局短评。"""
+    for limit, pool in OVER_QUIPS:
+        if score >= limit:
+            return _pick_quip(pool)
+    return _pick_quip(OVER_QUIPS[-1][1])
+
 
 class TetrisApp:
-    def __init__(self, root: tk.Tk, use_model: bool = True):
+    def __init__(self, root: tk.Tk):
         self.root = root
-        root.title("俄罗斯方块 · 本地模型版")
+        root.title("俄罗斯方块 · Python 版")
         root.configure(bg=BG)
         root.resizable(False, False)
         self.canvas = tk.Canvas(root, width=WIN_W, height=WIN_H, bg=BG, highlightthickness=0)
@@ -72,10 +150,8 @@ class TetrisApp:
         self.trail_rects = []
         self.trail_until = 0.0
         self.comments = []
-        self.msg_queue = queue.Queue()
-        self.llm = LocalLLM() if use_model else None
         self.comment_count = 0
-        self.comment_latency_ms = 0
+        self.high_at = ""
         self.high_score = self._load_high()
         self.confirm_action = None      # 游戏窗口内确认框：None / "exit" / "clear_high"
         self._paused_before_dialog = False
@@ -87,24 +163,18 @@ class TetrisApp:
         self._on_new_piece()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(TICK_MS, self._tick)
-        self.root.after(50, self._poll_messages)
         self.root.update_idletasks()
         self._block_ime()
         self._draw()
 
-    # ---------- 最高分持久化 ----------
+    # ---------- 最高分持久化（分数 + 取得时间，24 小时制精确到分） ----------
     def _load_high(self):
-        try:
-            data = json.loads(HIGH_FILE.read_text(encoding="utf-8"))
-            return max(0, int(data.get("best", 0)))
-        except Exception:
-            return 0
+        best, at = load_high_record()
+        self.high_at = at
+        return best
 
     def _save_high(self):
-        try:
-            HIGH_FILE.write_text(json.dumps({"best": self.high_score}), encoding="utf-8")
-        except OSError:
-            pass
+        save_high_record(self.high_score, self.high_at)
 
     # ---------- 键盘绑定 ----------
     def _bind_keys(self):
@@ -132,8 +202,6 @@ class TetrisApp:
         r.bind("M", lambda e: self._toggle_mute())
         r.bind("r", lambda e: self._restart())
         r.bind("R", lambda e: self._restart())
-        r.bind("l", lambda e: self._toggle_model())
-        r.bind("L", lambda e: self._toggle_model())
         r.bind("b", lambda e: self._request_clear_high())
         r.bind("B", lambda e: self._request_clear_high())
         r.bind("<Escape>", lambda e: self._on_escape())
@@ -276,17 +344,16 @@ class TetrisApp:
             self.flash_rows = list(g.last_cleared_rows)
             self.flash_until = time.monotonic() + FLASH_MS / 1000
             sounds.play("tetris" if cleared >= 4 else "clear")
-            combo_txt = f"，{g.combo + 1} 连击" if g.combo > 0 else ""
-            who = "自动模式" if self.auto_play else "玩家"
-            self._ask_comment(f"{who}一次消掉{cleared}行{combo_txt}，当前总分{g.score}")
+            self._add_comment(line_quip(cleared, g.combo))
         elif not silent_lock and not g.game_over:
             sounds.play("lock")
         if g.score > self.high_score:
             self.high_score = g.score
+            self.high_at = datetime.now().strftime("%Y-%m-%d %H:%M")
             self._save_high()
         if g.game_over:
             sounds.play("over")
-            self._ask_comment(f"游戏结束，最终得分{g.score}，累计消除{g.lines}行")
+            self._add_comment(game_over_quip(g.score))
         self._sync_piece()
 
     # ---------- 状态切换 ----------
@@ -308,15 +375,6 @@ class TetrisApp:
 
     def _toggle_mute(self):
         sounds.toggle_mute()
-        self._draw()
-
-    def _toggle_model(self):
-        if self.confirm_action:
-            return
-        if self.llm is None:
-            self.llm = LocalLLM()
-        else:
-            self.llm = None
         self._draw()
 
     def _restart(self):
@@ -381,6 +439,7 @@ class TetrisApp:
             return
         self.confirm_action = None
         self.high_score = 0
+        self.high_at = ""
         self._save_high()
         self.paused = self._paused_before_dialog
         self._show_notice("最高分已清除")
@@ -432,35 +491,11 @@ class TetrisApp:
             pass
         self._ime_handles = []
 
-    # ---------- 本地模型：仅生成点评 ----------
-    def _ask_comment(self, event):
-        if not self.llm or not self.llm.available:
-            return
-        threading.Thread(target=self._comment_worker, args=(event,), daemon=True).start()
-
-    def _comment_worker(self, event):
-        llm = self.llm
-        if llm is None:
-            return
-        text = llm.commentate(event)
-        if text:
-            self.msg_queue.put(("comment", (text, llm.last_latency_ms)))
-
-    def _poll_messages(self):
-        try:
-            while True:
-                kind, payload = self.msg_queue.get_nowait()
-                if kind == "comment":
-                    text, latency = payload
-                    self.comments = (self.comments + [text])[-3:]
-                    self.comment_count += 1
-                    if latency:
-                        self.comment_latency_ms = latency
-                    sounds.play("model")
-                self._draw()
-        except queue.Empty:
-            pass
-        self.root.after(50, self._poll_messages)
+    # ---------- 点评：纯 Python 模板生成 ----------
+    def _add_comment(self, text):
+        self.comments = (self.comments + [text])[-3:]
+        self.comment_count += 1
+        sounds.play("comment")
 
     # ---------- 绘制 ----------
     def _draw(self):
@@ -527,63 +562,81 @@ class TetrisApp:
         c = self.canvas
         g = self.game
         x = PANEL_X
-        c.create_rectangle(x, PAD, x + PANEL_W, WIN_H - PAD, fill=PANEL_BG, outline="#334155")
-        c.create_text(x + 14, 28, anchor="nw", text="俄罗斯方块", fill=TEXT, font=(self.ui, 16, "bold"))
-        c.create_text(x + 14, 56, anchor="nw", text="本地模型辅助版", fill=ACCENT, font=(self.ui, 9))
-        # 得分与最高分
-        c.create_text(x + 14, 84, anchor="nw", text="得分", fill=MUTED, font=(self.ui, 8))
-        c.create_text(x + 14, 98, anchor="nw", text=f"{g.score}", fill=TEXT, font=(self.mono, 20, "bold"))
-        c.create_text(x + PANEL_W - 14, 102, anchor="ne", text=f"最高 {max(self.high_score, g.score)}",
-                      fill=MUTED, font=(self.mono, 8))
+        c.create_rectangle(x, PAD, x + PANEL_W, PAD + BOARD_H, fill=PANEL_BG, outline="#334155")
+        c.create_text(x + 14, 36, anchor="nw", text="俄罗斯方块", fill=TEXT, font=(self.ui, 18, "bold"))
+        c.create_text(x + 14, 74, anchor="nw", text="纯 Python 版 · 离线运行", fill=ACCENT, font=(self.ui, 9))
+        # 得分 / 最高分 / 取得时间：分三行上下排列（左标签右数字），避免大数字并排遮挡
+        c.create_text(x + 14, 120, anchor="nw", text="得分", fill="#cbd5e1",
+                      font=(self.ui, 16, "bold"))
+        c.create_text(x + PANEL_W - 14, 116, anchor="ne", text=f"{g.score}", fill=TEXT,
+                      font=(self.mono, 20, "bold"))
+        c.create_text(x + 14, 162, anchor="nw", text="最高", fill=MUTED, font=(self.ui, 11, "bold"))
+        c.create_text(x + PANEL_W - 14, 162, anchor="ne", text=f"{max(self.high_score, g.score)}",
+                      fill="#cbd5e1", font=(self.mono, 13, "bold"))
+        if self.high_at and self.high_score > 0:
+            # 最高分取得日期时间（24 小时制，精确到分）
+            c.create_text(x + PANEL_W - 14, 186, anchor="ne", text=self.high_at,
+                          fill="#64748b", font=(self.mono, 8))
         # 消行 / 等级 / 连击
-        c.create_text(x + 14, 134, anchor="nw", text="消行 / 等级 / 连击", fill=MUTED, font=(self.ui, 8))
+        c.create_text(x + 14, 216, anchor="nw", text="消行 / 等级 / 连击", fill=MUTED, font=(self.ui, 8))
         combo_txt = f"x{g.combo + 1}" if g.combo > 0 else "-"
-        c.create_text(x + 14, 148, anchor="nw", text=f"{g.lines}  Lv.{g.level}  连击 {combo_txt}",
-                      fill=TEXT, font=(self.mono, 11, "bold"))
-        # 暂存与三个预览
-        c.create_text(x + 14, 186, anchor="nw", text="暂存 [C]", fill=MUTED, font=(self.ui, 8))
-        c.create_text(x + 104, 186, anchor="nw", text="下一个", fill=MUTED, font=(self.ui, 8))
-        self._piece_box(x + 14, 202, 76, 54, g.hold_kind, 14, "空")
+        c.create_text(x + 14, 234, anchor="nw", text=f"{g.lines}  Lv.{g.level}  连击 {combo_txt}",
+                      fill=TEXT, font=(self.mono, 13, "bold"))
+        c.create_line(x + 14, 272, x + PANEL_W - 14, 272, fill=GRID)
+        # 暂存（上）与下一个预览（下）：单列居中，四个框统一为 108 × 68
+        cx = x + PANEL_W // 2
+        bx = x + 40
+        c.create_text(cx, 290, text="暂存 [C]", fill=MUTED, font=(self.ui, 8))
+        self._piece_box(bx, 310, 108, 68, g.hold_kind, 16, "空")
+        c.create_text(cx, 402, text="下一个", fill=MUTED, font=(self.ui, 8))
         nxt = g.next_queue
-        self._piece_box(x + 104, 202, 112, 54, nxt[0] if len(nxt) > 0 else None, 16)
-        self._piece_box(x + 104, 262, 112, 36, nxt[1] if len(nxt) > 1 else None, 11)
-        self._piece_box(x + 104, 304, 112, 36, nxt[2] if len(nxt) > 2 else None, 11)
-        # 模式与当前落块
-        c.create_text(x + 14, 352, anchor="nw", text="模式  [H]自动  [P]暂停  [M]声音",
+        self._piece_box(bx, 422, 108, 68, nxt[0] if len(nxt) > 0 else None, 16)
+        self._piece_box(bx, 502, 108, 68, nxt[1] if len(nxt) > 1 else None, 16)
+        self._piece_box(bx, 582, 108, 68, nxt[2] if len(nxt) > 2 else None, 16)
+        # ---- 底部全宽卡片：左列操作说明；右列模式/本局数据 + 游戏点评 ----
+        c.create_rectangle(PAD, FOOTER_Y, WIN_W - PAD, WIN_H - PAD,
+                           fill=PANEL_BG, outline="#334155")
+        c.create_line(316, FOOTER_Y + 40, 316, WIN_H - PAD - 40, fill=GRID)
+        # 左列：操作说明
+        lx = PAD + 18
+        c.create_text(lx, 736, anchor="nw", text="操作说明", fill=MUTED, font=(self.ui, 9, "bold"))
+        hint_lines = ("← → / A D   左右移动",
+                      "↑ / W / 空格   旋转",
+                      "↓ / S   硬降",
+                      "C 暂存   H 自动   P 暂停   M 静音",
+                      "R 重开   B 清最高分   Esc 退出")
+        for i, line in enumerate(hint_lines):
+            c.create_text(lx, 764 + i * 29, anchor="nw", text=line, fill="#cbd5e1",
+                          font=(self.ui, 10))
+        # 右列上部：模式与当前落块、本局数据（原右上框下部移来）
+        rx = 330
+        c.create_text(rx, 726, anchor="nw", text="模式  [H]自动  [P]暂停  [M]声音",
                       fill=MUTED, font=(self.ui, 8))
         mode_name = "自动演示 · Python 计算" if self.auto_play else "手动操作"
-        c.create_text(x + 14, 366, anchor="nw", text=mode_name,
-                      fill="#4ade80" if self.auto_play else TEXT, font=(self.ui, 10, "bold"))
+        c.create_text(rx, 742, anchor="nw", text=mode_name,
+                      fill="#4ade80" if self.auto_play else TEXT, font=(self.ui, 11, "bold"))
         who = "自动（Python）" if self.auto_play else "玩家"
-        c.create_text(x + 14, 386, anchor="nw",
+        c.create_text(rx, 766, anchor="nw",
                       text=f"当前落块：{who}   声音：{'关' if sounds.muted else '开'}",
                       fill=MUTED, font=(self.ui, 8))
-        # 操作说明（“当前落块”之下、本地模型模块之上）
-        hints = ("←→/A D 移动  ↑/W/空格 旋转\n"
-                 "↓/S 硬降  C 暂存  H 自动\n"
-                 "P 暂停  M 静音  R 重开\n"
-                 "B 清最高分  Esc 退出")
-        c.create_text(x + 14, 408, anchor="nw", text=hints, fill=MUTED, font=(self.ui, 8))
-        # 本地模型（只负责短评）
-        c.create_text(x + 14, 476, anchor="nw", text="本地模型  [L]开关", fill=MUTED, font=(self.ui, 8))
-        if self.llm and self.llm.available:
-            status, color = self.llm.model[:24], ACCENT
-        elif self.llm:
-            status, color = "未连接，点评已跳过", "#f87171"
-        else:
-            status, color = "已关闭，仅用 Python 策略", "#facc15"
-        c.create_text(x + 14, 490, anchor="nw", text=status, fill=color, font=(self.mono, 8, "bold"))
-        stats = f"点评 {self.comment_count} 次 · {self.comment_latency_ms}ms"
-        c.create_text(x + 14, 506, anchor="nw", text=stats, fill=MUTED, font=(self.ui, 8))
-        c.create_text(x + 14, 526, anchor="nw", text="模型点评", fill=MUTED, font=(self.ui, 8))
+        c.create_text(rx, 788, anchor="nw", text="本局数据", fill=MUTED, font=(self.ui, 8))
+        c.create_text(rx, 803, anchor="nw",
+                      text=f"已落块 {g.piece_count}  ·  点评 {self.comment_count} 条",
+                      fill="#cbd5e1", font=(self.ui, 8))
+        c.create_text(rx, 818, anchor="nw", text="自动策略 El-Tetris · 纯 Python",
+                      fill="#64748b", font=(self.ui, 8))
+        c.create_line(rx, 842, WIN_W - PAD - 16, 842, fill=GRID)
+        # 右列下部：游戏点评（纯 Python 模板生成，离线可用）
+        c.create_text(rx, 856, anchor="nw", text="游戏点评 · Python 生成", fill=MUTED,
+                      font=(self.ui, 9, "bold"))
         if self.comments:
             for i, text in enumerate(reversed(self.comments)):
-                shown = text if len(text) <= 16 else text[:15] + "…"
-                c.create_text(x + 14, 540 + i * 18, anchor="nw", text=shown,
-                              fill=TEXT if i == 0 else "#94a3b8", font=(self.ui, 9))
+                shown = text if len(text) <= 14 else text[:13] + "…"
+                c.create_text(rx, 880 + i * 25, anchor="nw", text=shown,
+                              fill=TEXT if i == 0 else "#94a3b8", font=(self.ui, 10))
         else:
-            c.create_text(x + 14, 540, anchor="nw", text="（消行或结束时由本地模型点评）",
-                          fill="#64748b", font=(self.ui, 8))
+            c.create_text(rx, 880, anchor="nw", text="（消行或结束时自动点评）",
+                          fill="#64748b", font=(self.ui, 9))
         if self.confirm_action:
             self._draw_confirm()
         elif self.paused or g.game_over:
@@ -612,7 +665,8 @@ class TetrisApp:
         else:
             title, body = "清除最高分？", f"当前最高分 {self.high_score}，确定清零吗？"
             yes_label, yes_color = "确定清除", "#d97706"
-        x0, y0, x1, y1 = PAD + 20, PAD + 212, PAD + BOARD_W - 20, PAD + 388
+        x0, y0, x1, y1 = (PAD + 20, PAD + BOARD_H // 2 - 88,
+                          PAD + BOARD_W - 20, PAD + BOARD_H // 2 + 88)
         cx = (x0 + x1) // 2
         c.create_rectangle(PAD, PAD, PAD + BOARD_W, PAD + BOARD_H,
                            fill="#000000", outline="", stipple="gray50")
