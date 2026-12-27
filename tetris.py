@@ -140,6 +140,8 @@ class TetrisApp:
         self.ui = "Microsoft YaHei UI"
         self.mono = "Consolas"
         self.game = Tetris()
+        self.screen = "start"           # "start" 启动页 / "play" 游戏中
+        self.start_buttons = []         # 启动页按钮命中矩形 [(x0,y0,x1,y1,role), ...]
         self.auto_play = False
         self.paused = False
         self.seen_piece = -1
@@ -188,7 +190,7 @@ class TetrisApp:
         r.bind("<Up>", lambda e: self._manual("rotate", 1))
         r.bind("w", lambda e: self._manual("rotate", 1))
         r.bind("W", lambda e: self._manual("rotate", 1))
-        r.bind("<space>", lambda e: self._manual("rotate", 1))
+        r.bind("<space>", lambda e: self._on_space_key())
         r.bind("<Down>", lambda e: self._manual("hard"))
         r.bind("s", lambda e: self._manual("hard"))
         r.bind("S", lambda e: self._manual("hard"))
@@ -205,7 +207,7 @@ class TetrisApp:
         r.bind("b", lambda e: self._request_clear_high())
         r.bind("B", lambda e: self._request_clear_high())
         r.bind("<Escape>", lambda e: self._on_escape())
-        r.bind("<Return>", lambda e: self._on_confirm_key())
+        r.bind("<Return>", lambda e: self._on_return_key())
         r.bind("y", lambda e: self._on_confirm_key())
         r.bind("Y", lambda e: self._on_confirm_key())
         r.bind("n", lambda e: self._on_cancel_key())
@@ -225,6 +227,9 @@ class TetrisApp:
 
     # ---------- 主时钟 ----------
     def _tick(self):
+        if self.screen != "play":
+            self.root.after(TICK_MS, self._tick)
+            return
         g = self.game
         self._sync_piece()
         now = time.monotonic()
@@ -286,7 +291,7 @@ class TetrisApp:
     # ---------- 玩家操作 ----------
     def _manual(self, action, value=0):
         g = self.game
-        if self.paused or g.game_over or self.auto_play or self.confirm_action:
+        if self.screen != "play" or self.paused or g.game_over or self.auto_play or self.confirm_action:
             return
         refreshed = False
         if action == "move":
@@ -358,7 +363,7 @@ class TetrisApp:
 
     # ---------- 状态切换 ----------
     def _toggle_auto(self):
-        if self.confirm_action:
+        if self.confirm_action or self.screen != "play":
             return
         self.auto_play = not self.auto_play
         self.paused = False
@@ -367,18 +372,20 @@ class TetrisApp:
         self._draw()
 
     def _toggle_pause(self):
-        if self.confirm_action:
+        if self.confirm_action or self.screen != "play":
             return
         if not self.game.game_over:
             self.paused = not self.paused
             self._draw()
 
     def _toggle_mute(self):
+        if self.screen != "play":
+            return
         sounds.toggle_mute()
         self._draw()
 
     def _restart(self):
-        if self.confirm_action:
+        if self.confirm_action or self.screen != "play":
             return
         self.game.reset()
         self.paused = False
@@ -398,13 +405,41 @@ class TetrisApp:
         self._draw()
 
     def _on_escape(self):
+        if self.screen == "start":
+            self._on_close()
+            return
         if self.confirm_action:
             self._confirm_cancel()
         else:
             self._open_confirm("exit")
 
+    def _on_return_key(self):
+        if self.screen == "start":
+            self._enter_game()
+        else:
+            self._on_confirm_key()
+
+    def _on_space_key(self):
+        if self.screen == "start":
+            self._enter_game()
+        else:
+            self._manual("rotate", 1)
+
+    def _enter_game(self):
+        """启动页点「开始游戏」（或 Enter / 空格）：进入游戏画面并开始计时。"""
+        if self.screen == "play":
+            return
+        self.screen = "play"
+        self.start_buttons = []
+        self.paused = False
+        self.auto_play = False
+        self.confirm_action = None
+        self._on_new_piece()
+        self._draw()
+        self.root.focus_force()
+
     def _request_clear_high(self):
-        if self.confirm_action:
+        if self.confirm_action or self.screen != "play":
             return
         if self.high_score <= 0:
             self._show_notice("最高分已是 0")
@@ -420,6 +455,15 @@ class TetrisApp:
             self._confirm_cancel()
 
     def _on_click(self, event):
+        if self.screen == "start":
+            for x0, y0, x1, y1, role in self.start_buttons:
+                if x0 <= event.x <= x1 and y0 <= event.y <= y1:
+                    if role == "start":
+                        self._enter_game()
+                    elif role == "quit":
+                        self._on_close()
+                    return
+            return
         if not self.confirm_action:
             return
         for x0, y0, x1, y1, role in self._dialog_buttons:
@@ -498,9 +542,46 @@ class TetrisApp:
         sounds.play("comment")
 
     # ---------- 绘制 ----------
+    def _draw_start(self):
+        # 顶部装饰
+        for i, color in enumerate(COLORS.values()):
+            self._block(166 + i * 40, 170, color, size=34)
+
+        # 大标题
+        self.canvas.create_text(288, 336, text="俄罗斯方块", fill=TEXT, font=(self.ui, 46, "bold"))
+
+        # 副标题
+        self.canvas.create_text(288, 398, text="纯 Python 版 · 离线运行", fill=ACCENT, font=(self.ui, 13))
+
+        # 最高分区域（仅显示分数，不显示取得时间）
+        if self.high_score > 0:
+            self.canvas.create_text(288, 450, text=f"最高分  {self.high_score}", fill="#cbd5e1", font=(self.ui, 16, "bold"))
+        else:
+            self.canvas.create_text(288, 454, text="还没有最高分，来创造第一条纪录吧", fill=MUTED, font=(self.ui, 12))
+
+        # 「开始游戏」主按钮
+        self.canvas.create_rectangle(128, 560, 448, 648, fill=ACCENT, outline="")
+        self.canvas.create_text(288, 604, text="开始游戏", fill=BG, font=(self.ui, 20, "bold"))
+
+        # 「退出游戏」次按钮（与「开始游戏」同尺寸、同字号，仅配色不同）
+        self.canvas.create_rectangle(128, 676, 448, 764, fill="#1c2b48", outline="#334155")
+        self.canvas.create_text(288, 720, text="退出游戏", fill=TEXT, font=(self.ui, 20, "bold"))
+
+        # 底部提示
+        self.canvas.create_text(288, 870, text="点击按钮开始游戏  ·  Enter / 空格 开始  ·  Esc 退出", fill=MUTED, font=(self.ui, 10))
+
+        # 页脚
+        self.canvas.create_text(288, 966, text="俄罗斯方块 · Python 版  v1.1.2", fill="#64748b", font=(self.mono, 9))
+
+        # 设置按钮区域（两个按钮同尺寸 320x88）
+        self.start_buttons = [(128, 560, 448, 648, "start"), (128, 676, 448, 764, "quit")]
+
     def _draw(self):
         c = self.canvas
         c.delete("all")
+        if self.screen == "start":
+            self._draw_start()
+            return
         g = self.game
         c.create_rectangle(PAD - 2, PAD - 2, PAD + BOARD_W + 2, PAD + BOARD_H + 2,
                            fill="#0f172a", outline="#334155", width=2)
